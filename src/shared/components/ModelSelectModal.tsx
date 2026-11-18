@@ -10,7 +10,7 @@ import Checkbox from "./Checkbox";
 import Input from "./Input";
 import { cn } from "@/shared/utils/cn";
 import {
-  buildPassthroughAliasModels,
+  buildPassthroughPickerModels,
   buildNodeAliasModels,
   shouldConfirmSelectAll,
   parseHiddenModelsByProvider,
@@ -31,6 +31,7 @@ import {
 } from "./modelSelectLiveProviders";
 import { getModelsByProviderId, PROVIDER_ID_TO_ALIAS } from "@/shared/constants/models";
 import { getCompatibleFallbackModels } from "@/lib/providers/managedAvailableModels";
+import { getWebComboTargets } from "@/shared/utils/webComboTargets";
 import {
   getModelCatalogSourceLabel,
   matchesModelCatalogQuery,
@@ -40,13 +41,18 @@ import {
   OAUTH_PROVIDERS,
   NOAUTH_PROVIDERS,
   APIKEY_PROVIDERS,
+  SEARCH_PROVIDERS,
   isOpenAICompatibleProvider,
   isAnthropicCompatibleProvider,
 } from "@/shared/constants/providers";
 import { hasEligibleConnectionForModel } from "@/domain/connectionModelRules";
 import { useNotificationStore } from "@/store/notificationStore";
 import { useConfirmDialog } from "@/shared/hooks/useConfirmDialog";
-import { fetchProviderModels, type ProviderDegradation } from "./modelSelectDiscovery";
+import {
+  fetchPassthroughSyncedModels,
+  fetchProviderModels,
+  type ProviderDegradation,
+} from "./modelSelectDiscovery";
 import { DiscoveryDegradedNotice } from "./DiscoveryDegradedNotice";
 
 // Model/combo chips: compact pill on the kit outline Button (toggle via aria-pressed).
@@ -57,6 +63,7 @@ const PROVIDER_ORDER = [
   ...Object.keys(OAUTH_PROVIDERS),
   ...Object.keys(NOAUTH_PROVIDERS),
   ...Object.keys(APIKEY_PROVIDERS),
+  ...Object.keys(SEARCH_PROVIDERS),
 ];
 
 type ModelSelectModalProps = {
@@ -97,6 +104,8 @@ type ModelSelectModalProps = {
   multiSelect?: boolean;
   showCombos?: boolean;
   alwaysIncludeProviders?: string[] | null;
+  /** Enable native search/fetch operations only for endpoint-agnostic combo pickers. */
+  includeWebTargets?: boolean;
   /**
    * When true, picking a model does NOT auto-close the modal — the caller must close
    * explicitly. A "Done" button is rendered in the modal footer so the user has a clear
@@ -125,6 +134,7 @@ export default function ModelSelectModal({
   multiSelect = false,
   showCombos = true,
   alwaysIncludeProviders = [],
+  includeWebTargets = false,
   keepOpenOnSelect = false,
 }: ModelSelectModalProps) {
   const t = useTranslations("common");
@@ -160,6 +170,9 @@ export default function ModelSelectModal({
     localStorage.setItem("modelSelectShowConfiguredOnly", String(showConfiguredOnly));
   }, [showConfiguredOnly]);
   const [fetchedModels, setFetchedModels] = useState<Record<string, any[]>>({});
+  const [syncedPassthroughModels, setSyncedPassthroughModels] = useState<Record<string, unknown[]>>(
+    {}
+  );
   // Providers whose list comes from the built-in catalog, with the reason.
   const [degradedProviders, setDegradedProviders] = useState<Record<string, ProviderDegradation>>(
     {}
@@ -243,6 +256,11 @@ export default function ModelSelectModal({
     let cancelled = false;
 
     const loadCustomProviderModels = async () => {
+      const synced = await fetchPassthroughSyncedModels(
+        activeProviders.map((provider) => provider.provider)
+      );
+      if (!cancelled) setSyncedPassthroughModels(synced);
+
       const customProviderIds = activeProviders
         .filter((p) => shouldFetchLiveModels(p.provider))
         .map((p) => p.provider);
@@ -284,7 +302,7 @@ export default function ModelSelectModal({
   }, [isOpen, activeProviders]);
 
   const allProviders = useMemo(
-    () => ({ ...OAUTH_PROVIDERS, ...NOAUTH_PROVIDERS, ...APIKEY_PROVIDERS }),
+    () => ({ ...OAUTH_PROVIDERS, ...NOAUTH_PROVIDERS, ...APIKEY_PROVIDERS, ...SEARCH_PROVIDERS }),
     []
   );
   const alwaysIncludeProvidersKey = Array.isArray(alwaysIncludeProviders)
@@ -334,36 +352,20 @@ export default function ModelSelectModal({
         isProviderModelHidden(hiddenModelsByProvider, providerId, modelId);
 
       if (providerInfo.passthroughModels) {
-        // Passthrough aliases are stored prefixed by the canonical providerId
-        // (e.g. "github/gpt-4"), not the public alias (e.g. "gh/"), so we must
-        // filter/strip by providerId — matching the sibling custom-provider
-        // branch below. (port: decolua/9router#485)
-        const aliasModels = buildPassthroughAliasModels(
-          modelAliases as Record<string, string>,
-          providerId
-        ).filter((am) => !isHiddenForProvider(am.id));
-
-        // Merge custom models for passthrough providers
-        const customEntries = providerCustomModels
-          .filter((cm) => !aliasModels.some((am) => am.id === cm.id))
-          .filter((cm) => !isHiddenForProvider(cm.id))
-          .map((cm) => ({
-            id: cm.id,
-            name: cm.name || cm.id,
-            value: `${alias}/${cm.id}`,
-            isCustom: true,
-            source: normalizeModelCatalogSource(cm.source) === "imported" ? "imported" : "custom",
-          }));
-
-        const allModels = [...aliasModels, ...customEntries];
+        const allModels = buildPassthroughPickerModels({
+          providerId,
+          alias,
+          modelAliases: modelAliases as Record<string, string>,
+          customModels: providerCustomModels,
+          syncedModels: syncedPassthroughModels[providerId] || [],
+          isHidden: isHiddenForProvider,
+        });
 
         if (allModels.length > 0) {
           const matchedNode = providerNodes.find((node) => node.id === providerId);
-          const displayName = matchedNode?.name || providerInfo.name;
-
           groups[providerId] = {
-            name: displayName,
-            alias: alias,
+            name: matchedNode?.name || providerInfo.name,
+            alias,
             color: providerInfo.color,
             models: allModels,
           };
@@ -434,7 +436,13 @@ export default function ModelSelectModal({
           };
         }
       } else {
-        const systemModels = getModelsByProviderId(providerId);
+        const webTargets = includeWebTargets ? getWebComboTargets(providerId) : [];
+        const systemModels = [
+          ...getModelsByProviderId(providerId).filter(
+            (model) => !webTargets.some((target) => target.id === model.id)
+          ),
+          ...webTargets,
+        ];
 
         // Merge system models with user-added custom models
         const systemEntries = systemModels
@@ -474,6 +482,7 @@ export default function ModelSelectModal({
             alias: alias,
             color: providerInfo.color,
             models: allModels,
+            isWebOperation: webTargets.length > 0,
           };
         }
       }
@@ -488,7 +497,9 @@ export default function ModelSelectModal({
     providerNodes,
     customModels,
     fetchedModels,
+    includeWebTargets,
     hiddenModelsByProvider,
+    syncedPassthroughModels,
   ]);
 
   // Filter combos by search query
@@ -575,7 +586,10 @@ export default function ModelSelectModal({
 
   // Same combo-builder gate as Select All — CLI tool cards and other single-pick
   // callers should not grow provider checkboxes / a test toolbar.
-  const showProviderTestControls = keepOpenOnSelect && !multiSelect;
+  const showProviderTestControls =
+    keepOpenOnSelect &&
+    !multiSelect &&
+    Object.values(connectionFilteredGroups).some((group) => !group.isWebOperation);
 
   const workingModelsToSelect = useMemo(
     () =>
@@ -600,7 +614,12 @@ export default function ModelSelectModal({
   );
 
   const visibleProviderIds = useMemo(
-    () => listVisibleProviderIds(connectionFilteredGroups),
+    () =>
+      listVisibleProviderIds(
+        Object.fromEntries(
+          Object.entries(connectionFilteredGroups).filter(([, group]) => !group.isWebOperation)
+        )
+      ),
     [connectionFilteredGroups]
   );
 
@@ -700,7 +719,7 @@ export default function ModelSelectModal({
     const groups: Array<[string, Array<{ value?: string | null; id?: string | null }>]> =
       Object.entries(connectionFilteredGroups).map(([providerId, group]: [string, any]) => [
         providerId,
-        Array.isArray(group?.models) ? group.models : [],
+        !group.isWebOperation && Array.isArray(group?.models) ? group.models : [],
       ]);
 
     const targets = buildProviderTestTargets({
@@ -886,7 +905,7 @@ export default function ModelSelectModal({
             className="rounded-lg border border-border bg-bg-subtle px-2.5 py-2 space-y-2"
             data-testid="model-select-provider-test-panel"
           >
-            <p className="text-[11px] text-text-muted leading-snug">
+            <p className="text-xs text-text-muted leading-snug">
               {labelOrFallback(
                 "providerTestHint",
                 "Tip: check a provider → Test → Add working (or Remove working to undo)."
@@ -1035,7 +1054,7 @@ export default function ModelSelectModal({
                   providerSelected ? "ring-1 ring-inset ring-primary/35" : ""
                 }`}
               >
-                {showProviderTestControls ? (
+                {showProviderTestControls && !group.isWebOperation ? (
                   <Checkbox
                     checked={providerSelected}
                     onChange={() => handleToggleProviderForTest(providerId)}
