@@ -17,6 +17,7 @@ import { secureRandomFloat } from "../../../src/shared/utils/secureRandom";
 import { recordComboShadowRequest } from "../comboMetrics.ts";
 import { isRecord } from "./comboData.ts";
 import { filterVisibleComboTargets, resolveNestedComboTargets } from "./comboStructure.ts";
+import { projectComboForEndpoint } from "./endpointCapabilities.ts";
 import { toRecordedTarget } from "./comboPredicates.ts";
 import type {
   ComboLike,
@@ -49,7 +50,8 @@ export function resolveShadowTargets(
   combo: ComboLike,
   config: Record<string, unknown>,
   allCombos: ComboCollectionLike,
-  hiddenModelsByProvider?: HiddenModelsByProvider
+  hiddenModelsByProvider?: HiddenModelsByProvider,
+  scheduleTime = Date.now()
 ): ResolvedComboTarget[] {
   const shadowConfig = normalizeShadowRoutingConfig(config);
   if (!shadowConfig.enabled || shadowConfig.targets.length === 0) return [];
@@ -60,8 +62,11 @@ export function resolveShadowTargets(
     name: `${combo.name}:shadow`,
     models: shadowConfig.targets,
   };
+  const projected = projectComboForEndpoint(shadowCombo, allCombos, null, scheduleTime);
   return filterVisibleComboTargets(
-    resolveNestedComboTargets(shadowCombo, allCombos, new Set([combo.name]), 0, ["shadow"]),
+    resolveNestedComboTargets(projected.combo, projected.allCombos, new Set([combo.name]), 0, [
+      "shadow",
+    ]),
     hiddenModelsByProvider
   )
     .slice(0, shadowConfig.maxTargets)
@@ -71,12 +76,29 @@ export function resolveShadowTargets(
     }));
 }
 
-async function drainShadowResponse(response: Response): Promise<void> {
+/**
+ * A shadow response is never forwarded to a client. Consume its original
+ * stream one chunk at a time rather than teeing it with Response.clone() and
+ * buffering the entire body with arrayBuffer(). The latter retains both a
+ * growing byte buffer and an unread tee branch for large model outputs.
+ */
+export async function drainShadowResponse(response: Response): Promise<void> {
+  if (!response.body) return;
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
   try {
-    if (!response.body) return;
-    await response.arrayBuffer();
+    reader = response.body.getReader();
   } catch {
-    // Shadow draining is best-effort and must never affect the production response.
+    return; // A locked or already consumed body is best-effort.
+  }
+  try {
+    while (true) {
+      const { done } = await reader.read();
+      if (done) break;
+    }
+  } catch {
+    // Shadow draining must not affect production routing.
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -164,7 +186,7 @@ export function scheduleShadowRouting(
             }),
             shadowConfig.timeoutMs
           );
-          await drainShadowResponse(response.clone());
+          await drainShadowResponse(response);
           recordComboShadowRequest(combo.name, target.modelStr, {
             success: response.ok,
             latencyMs: Date.now() - startedAt,

@@ -46,6 +46,7 @@ export interface QuotaCacheEntry {
   nextResetAt: string | null;
   windowDurationMs?: number | null; // T08: optional rolling window duration
   burnMetrics?: QuotaBurnMetrics;
+  codexOwnerEpoch?: string; // opaque durable identity, never credential material
   /** When the latest attested-complete reading was recorded (see isCompleteUsageReading). */
   completeAt?: number;
 }
@@ -114,4 +115,20 @@ export function unmarkQuotaHealthy(connectionId: string): void {
 export function isQuotaHealthy(connectionId: string): boolean {
   const until = getQuotaCacheState().healthyUntil.get(connectionId);
   return until !== undefined && until > Date.now();
+}
+
+export function isStaleCodexReading(
+  provider: string,
+  prior: QuotaCacheEntry | null,
+  observedAt?: number
+): boolean {
+  return (
+    provider === "codex" &&
+    observedAt !== undefined &&
+    prior !== null &&
+    // fetchedAt covers entries with no windows, such as a 429 exhaustion mark.
+    (prior.fetchedAt > observedAt ||
+      (prior.completeAt ?? 0) > observedAt ||
+      Object.values(prior.quotas).some((quota) => (quota.observedAt ?? 0) > observedAt))
+  );
 }

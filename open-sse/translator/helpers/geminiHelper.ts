@@ -1,9 +1,10 @@
 // Gemini helper functions for translator
 
 import { safeParseJSON } from "./jsonUtil.ts";
+import { inferMediaMimeTypeFromUrl } from "./mediaMime.ts";
 import { videoPartToGemini } from "./mediaContentParts.ts";
 import { coerceSchemaValueShapes } from "./schemaValueShapes.ts";
-import { createSchemaBudget, createSchemaMeter } from "./schemaBudget.ts";
+import { assertSchemaNestingDepth, createSchemaBudget, createSchemaMeter } from "./schemaBudget.ts";
 import type { SchemaBudget, SchemaMeter } from "./schemaBudget.ts";
 import { mergeLiteralUnions } from "./schemaLiteralUnions.ts";
 
@@ -35,6 +36,15 @@ export const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set([
   // decolua/9router#4283: ajv-errors `errorMessage` keyword emitted by some tool
   // generators — "Unknown name \"errorMessage\" ... Cannot find field".
   "errorMessage",
+  // Same class: the plural ajv-errors spelling, editor hints (`doNotSuggest`,
+  // `suggestSortText`) and OpenAPI-only annotations that a Pydantic/OpenAPI
+  // generator emits next to `oneOf` (`discriminator`, `xml`, `externalDocs`).
+  "errorMessages",
+  "doNotSuggest",
+  "suggestSortText",
+  "discriminator",
+  "xml",
+  "externalDocs",
   // decolua/9router#4169: Anthropic prompt-caching annotation leaking into tool
   // schemas — "Unknown name \"cache_control\" ... Cannot find field".
   "cache_control",
@@ -129,6 +139,9 @@ export const GEMINI_UNSUPPORTED_SCHEMA_KEYS = new Set([
 ]);
 
 export const UNSUPPORTED_SCHEMA_CONSTRAINTS = [...GEMINI_UNSUPPORTED_SCHEMA_KEYS];
+
+// Numeric bounds Phase 4 keeps (the length and count bounds are stripped there).
+const NUMERIC_BOUND_KEYS = ["minimum", "maximum", "minProperties", "maxProperties"] as const;
 
 // Default safety settings for the standard Gemini API surface.
 //
@@ -227,13 +240,14 @@ function normalizeGeminiMediaResolution(...values: unknown[]): JsonRecord | unde
 export function convertOpenAIContentToParts(content: unknown): JsonRecord[] {
   const parts: JsonRecord[] = [];
 
+  // Gemini rejects a part with an empty or missing `text`.
   if (typeof content === "string") {
-    parts.push({ text: content });
+    if (content) parts.push({ text: content });
   } else if (Array.isArray(content)) {
     for (const item of content) {
       const rec = toRecord(item);
       if (rec.type === "text") {
-        parts.push({ text: rec.text });
+        if (typeof rec.text === "string" && rec.text) parts.push({ text: rec.text });
       } else if (rec.type === "video_url" || rec.type === "input_video") {
         const video = videoPartToGemini(rec);
         if (video) parts.push(video);
@@ -372,10 +386,11 @@ export function convertOpenAIContentToParts(content: unknown): JsonRecord[] {
           // but Gemini's Part schema natively accepts `fileData: { fileUri }` for
           // HTTP/HTTPS sources — the model fetches the asset itself. Pass the URL
           // through instead of dropping it (#2807; ported from upstream PR #344).
-          // The MIME type is intentionally `image/*` because we do not block on
-          // a HEAD request to sniff it; Gemini infers the concrete type on fetch.
+          // `fileData.mimeType` is an IANA media type, so infer a concrete one from
+          // the URL path (no HEAD request: this helper is synchronous). A literal
+          // `image/*` is rejected upstream with "Unsupported mime type" (#22148).
           parts.push({
-            fileData: { fileUri: fileData, mimeType: "image/*" },
+            fileData: { fileUri: fileData, mimeType: inferMediaMimeTypeFromUrl(fileData) },
             ...(mediaResolution ? { mediaResolution } : {}),
           });
         }
@@ -878,7 +893,7 @@ function flattenAnyOfOneOf(obj: unknown): void {
       const bestIdx = selectBest(nonNullSchemas);
       const selected = nonNullSchemas[bestIdx];
       delete record.anyOf;
-      Object.assign(record, toRecord(selected));
+      mergeBranchIntoRecord(record, selected);
     }
   }
 
@@ -888,11 +903,32 @@ function flattenAnyOfOneOf(obj: unknown): void {
       const bestIdx = selectBest(nonNullSchemas);
       const selected = nonNullSchemas[bestIdx];
       delete record.oneOf;
-      Object.assign(record, toRecord(selected));
+      mergeBranchIntoRecord(record, selected);
     }
   }
 
   forEachSubschema(record, flattenAnyOfOneOf);
+}
+
+// A branch may carry its own `properties`/`required` ("at least one of" constraint
+// branches, oneOf variants that add fields); Object.assign would clobber the
+// parent's, silently dropping mandatory parameters, so merge those two keys and
+// assign the rest as before.
+function mergeBranchIntoRecord(record: JsonRecord, selected: unknown): void {
+  const branch = toRecord(selected);
+  const parentProperties = record.properties;
+  const parentRequired = record.required;
+  for (const key of Object.keys(branch)) {
+    if (key === "properties" && parentProperties) {
+      record.properties = { ...toRecord(parentProperties), ...toRecord(branch.properties) };
+    } else if (key === "required" && Array.isArray(parentRequired)) {
+      record.required = Array.from(
+        new Set([...parentRequired, ...(Array.isArray(branch.required) ? branch.required : [])])
+      );
+    } else {
+      record[key] = branch[key];
+    }
+  }
 }
 
 // Gemini only accepts `items` on an ARRAY node and `properties` on an OBJECT node
@@ -1016,6 +1052,13 @@ function preserveNullable(obj: unknown): void {
   }
 }
 
+/** Property Phase 6 adds to an empty object schema (stripped again by geminiPlaceholderArgs.ts). */
+export const GEMINI_PLACEHOLDER_KEY = "reason";
+export const GEMINI_PLACEHOLDER_SCHEMA = Object.freeze({
+  type: "string",
+  description: "Brief explanation of why you are calling this tool",
+});
+
 export function cleanJSONSchemaForAntigravity(
   schema: unknown,
   options: {
@@ -1029,6 +1072,10 @@ export function cleanJSONSchemaForAntigravity(
   if (!schema || typeof schema !== "object") return schema;
 
   const location = options.location ?? "schema";
+  // Depth first: cloneSchemaValue() below recurses per nesting level, and the `$ref`
+  // meter never charges a plain nested schema, so an unbounded deep body used to reach
+  // V8's stack limit and surface as a 500 instead of this 400.
+  assertSchemaNestingDepth(schema, location);
   const meter = createSchemaMeter(options.budget ?? createSchemaBudget(), location);
   const root = cloneSchemaValue(schema);
   let cleaned = inlineLocalSchemaRefs(root, root, new Set<string>(), meter);
@@ -1070,6 +1117,32 @@ export function cleanJSONSchemaForAntigravity(
   // Phase 4: Remove all unsupported keywords at ALL levels (including inside arrays).
   removeUnsupportedKeywords(cleaned, GEMINI_UNSUPPORTED_SCHEMA_KEYS);
 
+  // Phase 4b: string-encoded bounds ("5") that survive Phase 4 become numbers. Only the
+  // Gemini request path ran the shared tool-schema coercion; the Antigravity envelope did not.
+  // Not imported from schemaCoercion.ts: that module pulls in the DB layer.
+  function coerceNumericBounds(obj: unknown): void {
+    if (!obj || typeof obj !== "object") return;
+
+    if (Array.isArray(obj)) {
+      for (const item of obj) {
+        coerceNumericBounds(item);
+      }
+      return;
+    }
+
+    const record = obj as JsonRecord;
+    for (const key of NUMERIC_BOUND_KEYS) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) {
+        record[key] = Number(value);
+      }
+    }
+
+    forEachSubschema(record, coerceNumericBounds);
+  }
+
+  coerceNumericBounds(cleaned);
+
   // Phase 5: Cleanup required fields recursively.
   function cleanupRequired(obj: unknown): void {
     if (!obj || typeof obj !== "object") return;
@@ -1105,7 +1178,10 @@ export function cleanJSONSchemaForAntigravity(
 
   cleanupRequired(cleaned);
 
-  // Phase 6: Add placeholder for empty object schemas (Antigravity requirement).
+  // Phase 6: Add placeholder for empty object schemas. It stays on the request:
+  // Gemini rejects an OBJECT with empty `properties` ("should be non-empty for OBJECT
+  // type") and Claude on Antigravity (VALIDATED mode) needs one required property.
+  // The model fills it, so geminiPlaceholderArgs.ts drops it from the tool-call args.
   function addPlaceholders(obj: unknown): void {
     if (!obj || typeof obj !== "object") return;
 
@@ -1119,13 +1195,8 @@ export function cleanJSONSchemaForAntigravity(
     const record = obj as JsonRecord;
     if (record.type === "object") {
       if (!record.properties || Object.keys(toRecord(record.properties)).length === 0) {
-        record.properties = {
-          reason: {
-            type: "string",
-            description: "Brief explanation of why you are calling this tool",
-          },
-        };
-        record.required = ["reason"];
+        record.properties = { [GEMINI_PLACEHOLDER_KEY]: { ...GEMINI_PLACEHOLDER_SCHEMA } };
+        record.required = [GEMINI_PLACEHOLDER_KEY];
       }
     }
 
@@ -1188,6 +1259,32 @@ export function cleanJSONSchemaForAntigravity(
   }
 
   ensureArrayItems(cleaned);
+
+  // Phase 9: Gemini rejects `items` outside ARRAY and `properties`/`required` outside OBJECT.
+  // MCP schemas mix them with other types. Runs last so earlier phases cannot re-add them.
+  function pruneKeywordsByType(obj: unknown): void {
+    if (!obj || typeof obj !== "object") return;
+
+    if (Array.isArray(obj)) {
+      for (const item of obj) {
+        pruneKeywordsByType(item);
+      }
+      return;
+    }
+
+    const record = obj as JsonRecord;
+    if (typeof record.type === "string") {
+      if (record.type !== "array") delete record.items;
+      if (record.type !== "object") {
+        delete record.properties;
+        delete record.required;
+      }
+    }
+
+    forEachSubschema(record, pruneKeywordsByType);
+  }
+
+  pruneKeywordsByType(cleaned);
 
   return cleaned;
 }

@@ -10,7 +10,7 @@ import Checkbox from "./Checkbox";
 import Input from "./Input";
 import { cn } from "@/shared/utils/cn";
 import {
-  buildPassthroughAliasModels,
+  buildPassthroughPickerModels,
   buildNodeAliasModels,
   shouldConfirmSelectAll,
   parseHiddenModelsByProvider,
@@ -31,6 +31,7 @@ import {
 } from "./modelSelectLiveProviders";
 import { getModelsByProviderId, PROVIDER_ID_TO_ALIAS } from "@/shared/constants/models";
 import { getCompatibleFallbackModels } from "@/lib/providers/managedAvailableModels";
+import { getWebComboTargets } from "@/shared/utils/webComboTargets";
 import {
   getModelCatalogSourceLabel,
   matchesModelCatalogQuery,
@@ -40,14 +41,24 @@ import {
   OAUTH_PROVIDERS,
   NOAUTH_PROVIDERS,
   APIKEY_PROVIDERS,
+  SEARCH_PROVIDERS,
   isOpenAICompatibleProvider,
   isAnthropicCompatibleProvider,
 } from "@/shared/constants/providers";
 import { hasEligibleConnectionForModel } from "@/domain/connectionModelRules";
 import { useNotificationStore } from "@/store/notificationStore";
 import { useConfirmDialog } from "@/shared/hooks/useConfirmDialog";
-import { fetchProviderModels, type ProviderDegradation } from "./modelSelectDiscovery";
+import { useModelCapabilityProbes } from "@/shared/hooks/useModelCapabilityProbes";
+import {
+  fetchPassthroughSyncedModels,
+  fetchProviderModels,
+  type ProviderDegradation,
+} from "./modelSelectDiscovery";
 import { DiscoveryDegradedNotice } from "./DiscoveryDegradedNotice";
+import {
+  ModelCapabilityProbeBadge,
+  ModelCapabilityProbeControls,
+} from "./ModelCapabilityProbeControls";
 
 // Model/combo chips: compact pill on the kit outline Button (toggle via aria-pressed).
 const CHIP_CLASS = "h-auto min-h-0 rounded-xl px-2 py-1 text-xs font-medium";
@@ -57,6 +68,7 @@ const PROVIDER_ORDER = [
   ...Object.keys(OAUTH_PROVIDERS),
   ...Object.keys(NOAUTH_PROVIDERS),
   ...Object.keys(APIKEY_PROVIDERS),
+  ...Object.keys(SEARCH_PROVIDERS),
 ];
 
 type ModelSelectModalProps = {
@@ -97,6 +109,8 @@ type ModelSelectModalProps = {
   multiSelect?: boolean;
   showCombos?: boolean;
   alwaysIncludeProviders?: string[] | null;
+  /** Enable native search/fetch operations only for endpoint-agnostic combo pickers. */
+  includeWebTargets?: boolean;
   /**
    * When true, picking a model does NOT auto-close the modal — the caller must close
    * explicitly. A "Done" button is rendered in the modal footer so the user has a clear
@@ -125,6 +139,7 @@ export default function ModelSelectModal({
   multiSelect = false,
   showCombos = true,
   alwaysIncludeProviders = [],
+  includeWebTargets = false,
   keepOpenOnSelect = false,
 }: ModelSelectModalProps) {
   const t = useTranslations("common");
@@ -160,6 +175,9 @@ export default function ModelSelectModal({
     localStorage.setItem("modelSelectShowConfiguredOnly", String(showConfiguredOnly));
   }, [showConfiguredOnly]);
   const [fetchedModels, setFetchedModels] = useState<Record<string, any[]>>({});
+  const [syncedPassthroughModels, setSyncedPassthroughModels] = useState<Record<string, unknown[]>>(
+    {}
+  );
   // Providers whose list comes from the built-in catalog, with the reason.
   const [degradedProviders, setDegradedProviders] = useState<Record<string, ProviderDegradation>>(
     {}
@@ -243,6 +261,11 @@ export default function ModelSelectModal({
     let cancelled = false;
 
     const loadCustomProviderModels = async () => {
+      const synced = await fetchPassthroughSyncedModels(
+        activeProviders.map((provider) => provider.provider)
+      );
+      if (!cancelled) setSyncedPassthroughModels(synced);
+
       const customProviderIds = activeProviders
         .filter((p) => shouldFetchLiveModels(p.provider))
         .map((p) => p.provider);
@@ -284,7 +307,7 @@ export default function ModelSelectModal({
   }, [isOpen, activeProviders]);
 
   const allProviders = useMemo(
-    () => ({ ...OAUTH_PROVIDERS, ...NOAUTH_PROVIDERS, ...APIKEY_PROVIDERS }),
+    () => ({ ...OAUTH_PROVIDERS, ...NOAUTH_PROVIDERS, ...APIKEY_PROVIDERS, ...SEARCH_PROVIDERS }),
     []
   );
   const alwaysIncludeProvidersKey = Array.isArray(alwaysIncludeProviders)
@@ -334,36 +357,20 @@ export default function ModelSelectModal({
         isProviderModelHidden(hiddenModelsByProvider, providerId, modelId);
 
       if (providerInfo.passthroughModels) {
-        // Passthrough aliases are stored prefixed by the canonical providerId
-        // (e.g. "github/gpt-4"), not the public alias (e.g. "gh/"), so we must
-        // filter/strip by providerId — matching the sibling custom-provider
-        // branch below. (port: decolua/9router#485)
-        const aliasModels = buildPassthroughAliasModels(
-          modelAliases as Record<string, string>,
-          providerId
-        ).filter((am) => !isHiddenForProvider(am.id));
-
-        // Merge custom models for passthrough providers
-        const customEntries = providerCustomModels
-          .filter((cm) => !aliasModels.some((am) => am.id === cm.id))
-          .filter((cm) => !isHiddenForProvider(cm.id))
-          .map((cm) => ({
-            id: cm.id,
-            name: cm.name || cm.id,
-            value: `${alias}/${cm.id}`,
-            isCustom: true,
-            source: normalizeModelCatalogSource(cm.source) === "imported" ? "imported" : "custom",
-          }));
-
-        const allModels = [...aliasModels, ...customEntries];
+        const allModels = buildPassthroughPickerModels({
+          providerId,
+          alias,
+          modelAliases: modelAliases as Record<string, string>,
+          customModels: providerCustomModels,
+          syncedModels: syncedPassthroughModels[providerId] || [],
+          isHidden: isHiddenForProvider,
+        });
 
         if (allModels.length > 0) {
           const matchedNode = providerNodes.find((node) => node.id === providerId);
-          const displayName = matchedNode?.name || providerInfo.name;
-
           groups[providerId] = {
-            name: displayName,
-            alias: alias,
+            name: matchedNode?.name || providerInfo.name,
+            alias,
             color: providerInfo.color,
             models: allModels,
           };
@@ -434,7 +441,13 @@ export default function ModelSelectModal({
           };
         }
       } else {
-        const systemModels = getModelsByProviderId(providerId);
+        const webTargets = includeWebTargets ? getWebComboTargets(providerId) : [];
+        const systemModels = [
+          ...getModelsByProviderId(providerId).filter(
+            (model) => !webTargets.some((target) => target.id === model.id)
+          ),
+          ...webTargets,
+        ];
 
         // Merge system models with user-added custom models
         const systemEntries = systemModels
@@ -474,6 +487,7 @@ export default function ModelSelectModal({
             alias: alias,
             color: providerInfo.color,
             models: allModels,
+            isWebOperation: webTargets.length > 0,
           };
         }
       }
@@ -488,15 +502,10 @@ export default function ModelSelectModal({
     providerNodes,
     customModels,
     fetchedModels,
+    includeWebTargets,
     hiddenModelsByProvider,
+    syncedPassthroughModels,
   ]);
-
-  // Filter combos by search query
-  const filteredCombos = useMemo(() => {
-    if (!searchQuery.trim()) return combos;
-    const query = searchQuery.toLowerCase();
-    return combos.filter((c) => c.name.toLowerCase().includes(query));
-  }, [combos, searchQuery]);
 
   // Filter models by search query
   const filteredGroups = useMemo(() => {
@@ -528,7 +537,7 @@ export default function ModelSelectModal({
   }, [groupedModels, searchQuery]);
 
   // Filter models by connection eligibility when toggle is on
-  const connectionFilteredGroups = useMemo(() => {
+  const eligibleGroups = useMemo(() => {
     if (!showConfiguredOnly) return filteredGroups;
 
     const result: Record<string, any> = {};
@@ -545,6 +554,17 @@ export default function ModelSelectModal({
     });
     return result;
   }, [filteredGroups, showConfiguredOnly, activeProviders]);
+
+  const probes = useModelCapabilityProbes(isOpen, eligibleGroups, activeProviders);
+  const connectionFilteredGroups = probes.groups;
+
+  // Filter combos by search query
+  const filteredCombos = useMemo(() => {
+    if (probes.filters.size > 0) return [];
+    if (!searchQuery.trim()) return combos;
+    const query = searchQuery.toLowerCase();
+    return combos.filter((c) => c.name.toLowerCase().includes(query));
+  }, [combos, probes.filters.size, searchQuery]);
 
   // Flat list of currently visible provider models (respects search + configured-only).
   // Used by Select all / Unselect all — does not include the Combos section.
@@ -575,7 +595,10 @@ export default function ModelSelectModal({
 
   // Same combo-builder gate as Select All — CLI tool cards and other single-pick
   // callers should not grow provider checkboxes / a test toolbar.
-  const showProviderTestControls = keepOpenOnSelect && !multiSelect;
+  const showProviderTestControls =
+    keepOpenOnSelect &&
+    !multiSelect &&
+    Object.values(connectionFilteredGroups).some((group) => !group.isWebOperation);
 
   const workingModelsToSelect = useMemo(
     () =>
@@ -600,7 +623,12 @@ export default function ModelSelectModal({
   );
 
   const visibleProviderIds = useMemo(
-    () => listVisibleProviderIds(connectionFilteredGroups),
+    () =>
+      listVisibleProviderIds(
+        Object.fromEntries(
+          Object.entries(connectionFilteredGroups).filter(([, group]) => !group.isWebOperation)
+        )
+      ),
     [connectionFilteredGroups]
   );
 
@@ -700,7 +728,7 @@ export default function ModelSelectModal({
     const groups: Array<[string, Array<{ value?: string | null; id?: string | null }>]> =
       Object.entries(connectionFilteredGroups).map(([providerId, group]: [string, any]) => [
         providerId,
-        Array.isArray(group?.models) ? group.models : [],
+        !group.isWebOperation && Array.isArray(group?.models) ? group.models : [],
       ]);
 
     const targets = buildProviderTestTargets({
@@ -874,19 +902,23 @@ export default function ModelSelectModal({
               {allVisibleSelected
                 ? labelOrFallback("unselectAll", "Unselect all")
                 : labelOrFallback("selectAll", "Select all")}
-              <span className="ml-1 text-[10px] text-text-muted font-normal">
+              <span className="ml-1 text-3xs text-text-muted font-normal">
                 ({visibleModels.length})
               </span>
             </Button>
           )}
         </div>
 
+        {probes.showControls && (
+          <ModelCapabilityProbeControls {...probes} ready={probes.ready && !testingProviders} />
+        )}
+
         {showProviderTestControls && (
           <div
             className="rounded-lg border border-border bg-bg-subtle px-2.5 py-2 space-y-2"
             data-testid="model-select-provider-test-panel"
           >
-            <p className="text-[11px] text-text-muted leading-snug">
+            <p className="text-xs text-text-muted leading-snug">
               {labelOrFallback(
                 "providerTestHint",
                 "Tip: check a provider → Test → Add working (or Remove working to undo)."
@@ -895,7 +927,7 @@ export default function ModelSelectModal({
 
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="text-[11px] text-text-muted">
+                <span className="text-2xs text-text-muted">
                   {labelOrFallback(
                     "providersSelectedCount",
                     `${selectedProviderIds.size} providers checked`,
@@ -910,7 +942,7 @@ export default function ModelSelectModal({
                   }
                   disabled={visibleProviderIds.length === 0 || testingProviders}
                   data-testid="model-select-toggle-all-providers"
-                  className="text-[11px]"
+                  className="text-2xs"
                 >
                   {allProvidersChecked
                     ? labelOrFallback("clearProviderSelection", "Uncheck providers")
@@ -960,7 +992,7 @@ export default function ModelSelectModal({
                       ? labelOrFallback("unselectWorkingModels", "Unselect working")
                       : labelOrFallback("selectWorkingModels", "Add working")}
                     <span
-                      className={`ml-1 text-[10px] font-normal ${
+                      className={`ml-1 text-3xs font-normal ${
                         canRemoveWorking ? "opacity-80" : "text-text-muted"
                       }`}
                     >
@@ -986,7 +1018,7 @@ export default function ModelSelectModal({
             <div className="flex items-center gap-1.5 mb-1.5 sticky top-0 z-10 bg-surface py-1">
               <Icon name="layers" size={14} className="text-primary" />
               <span className="text-xs font-medium text-primary">{t("combos")}</span>
-              <span className="text-[10px] text-text-muted">({filteredCombos.length})</span>
+              <span className="text-3xs text-text-muted">({filteredCombos.length})</span>
             </div>
             <div className="flex flex-wrap gap-1.5">
               {filteredCombos.map((combo) => {
@@ -1035,7 +1067,7 @@ export default function ModelSelectModal({
                   providerSelected ? "ring-1 ring-inset ring-primary/35" : ""
                 }`}
               >
-                {showProviderTestControls ? (
+                {showProviderTestControls && !group.isWebOperation ? (
                   <Checkbox
                     checked={providerSelected}
                     onChange={() => handleToggleProviderForTest(providerId)}
@@ -1052,7 +1084,7 @@ export default function ModelSelectModal({
                         <span className="text-xs font-medium text-primary truncate">
                           {group.name}
                         </span>
-                        <span className="text-[10px] text-text-muted shrink-0">
+                        <span className="text-3xs text-text-muted shrink-0">
                           ({group.models.length})
                         </span>
                       </span>
@@ -1065,7 +1097,7 @@ export default function ModelSelectModal({
                       style={{ backgroundColor: group.color }}
                     />
                     <span className="text-xs font-medium text-primary">{group.name}</span>
-                    <span className="text-[10px] text-text-muted">({group.models.length})</span>
+                    <span className="text-3xs text-text-muted">({group.models.length})</span>
                   </>
                 )}
               </div>
@@ -1075,6 +1107,7 @@ export default function ModelSelectModal({
                   const isSelected = isValueSelected(model.value);
                   const isAdded = addedModelValues.includes(model.value);
                   const testStatus = modelTestStatus[model.value];
+                  const evidence = probes.evidenceFor(providerId, model.value);
                   return (
                     <Button
                       key={model.id}
@@ -1098,19 +1131,22 @@ export default function ModelSelectModal({
                       {isAdded && <span className="mr-0.5 opacity-70">✓</span>}
                       {model.name}
                       {model.source && (
-                        <span className="ml-1 text-[10px] uppercase opacity-70">
+                        <span className="ml-1 text-3xs uppercase opacity-70">
                           {getModelCatalogSourceLabel(model.source)}
                         </span>
                       )}
                       {testStatus === "ok" && (
-                        <span className="ml-1 rounded px-1 py-px text-[9px] font-semibold uppercase tracking-wide bg-success/20 text-success">
+                        <span className="ml-1 rounded px-1 py-px text-3xs font-semibold uppercase tracking-wide bg-success/20 text-success">
                           ok
                         </span>
                       )}
                       {testStatus === "error" && (
-                        <span className="ml-1 rounded px-1 py-px text-[9px] font-semibold uppercase tracking-wide bg-error/20 text-error">
+                        <span className="ml-1 rounded px-1 py-px text-3xs font-semibold uppercase tracking-wide bg-error/20 text-error">
                           fail
                         </span>
+                      )}
+                      {evidence && (
+                        <ModelCapabilityProbeBadge capabilities={evidence} now={probes.now} />
                       )}
                     </Button>
                   );

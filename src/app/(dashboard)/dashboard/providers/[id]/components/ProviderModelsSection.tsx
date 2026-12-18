@@ -25,6 +25,7 @@ import {
 import ModelRow, { ModelVisibilityToolbar } from "./ModelRow";
 import PassthroughModelsSection from "./PassthroughModelsSection";
 import CompatibleModelsSection from "./CompatibleModelsSection";
+import { useProviderContextOverrides } from "../hooks/useProviderContextOverrides";
 import type { ModelCompatSavePatch } from "../hooks/useModelVisibilityHandlers";
 
 export interface ProviderModelsSectionProps {
@@ -195,6 +196,13 @@ export default function ProviderModelsSection({
 }: ProviderModelsSectionProps) {
   const [freeFilter, setFreeFilter] = useState<"all" | "free" | "paid">("all");
   const [sortFreeFirst, setSortFreeFirst] = useState(false);
+  // Catalog rows only: the compatible/passthrough branches mount their own copy of
+  // the hook, so skip the duplicate fetch here. The key is the CANONICAL provider
+  // id — the one the capability resolver reads model_context_overrides by and the
+  // PUT guard validates — not the storage alias.
+  const isCatalogBranch = !isManagedAvailableModelsProvider && !providerInfo?.passthroughModels;
+  const { contextOverrides, savingContextModelId, saveContextWindowOverride } =
+    useProviderContextOverrides(providerId, t, { enabled: isCatalogBranch });
   const canConfigureAutoFetchModels = connections.some(
     (connection) => connection.isActive !== false && typeof connection.id === "string"
   );
@@ -205,7 +213,7 @@ export default function ProviderModelsSection({
       onClick={handleToggleAutoFetchModels}
       disabled={togglingAutoFetchModels}
       aria-pressed={isAutoFetchModelsEnabled}
-      className="text-[12px]"
+      className="text-xs"
       title={providerText(
         t,
         "autoFetchModelsTooltip",
@@ -229,7 +237,7 @@ export default function ProviderModelsSection({
       onClick={handleToggleAutoSync}
       disabled={togglingAutoSync}
       aria-pressed={isAutoSyncEnabled}
-      className="text-[12px]"
+      className="text-xs"
       title={t("autoSyncTooltip")}
     >
       <Icon
@@ -258,7 +266,7 @@ export default function ProviderModelsSection({
       onClick={handleClearAllModels}
       disabled={clearingModels}
       title={t("clearAllModels")}
-      className="text-[12px]"
+      className="text-xs"
     >
       <span>{t("clearAllModels")}</span>
     </Button>
@@ -539,15 +547,21 @@ export default function ProviderModelsSection({
               endpointInfo={(() => {
                 const discovered = syncedAvailableModels.find((row) => row.id === model.id);
                 const operator = modelMeta.customModels.find((row) => row.id === model.id);
+                // Endpoint metadata and its provenance travel together: taking them
+                // from different rows reports a discovered list under a registry
+                // row's (absent) provenance, which is how a declared Mistral card
+                // still rendered as "Assumed". The operator row wins outright; then
+                // the discovered row; the registry row only when it declares a list.
+                const endpointSource = operator?.supportedEndpoints?.length
+                  ? operator
+                  : discovered?.supportedEndpoints?.length
+                    ? discovered
+                    : model.supportedEndpoints?.length
+                      ? model
+                      : undefined;
                 return {
-                  supportedEndpoints:
-                    operator?.supportedEndpoints ??
-                    model.supportedEndpoints ??
-                    discovered?.supportedEndpoints,
-                  endpointCapabilitySource:
-                    operator?.endpointCapabilitySource ??
-                    model.endpointCapabilitySource ??
-                    discovered?.endpointCapabilitySource,
+                  supportedEndpoints: endpointSource?.supportedEndpoints,
+                  endpointCapabilitySource: endpointSource?.endpointCapabilitySource,
                   discoveredEndpoints: discovered?.supportedEndpoints,
                   resettable: Boolean(
                     discovered && operator?.endpointCapabilitySource === "operator"
@@ -580,6 +594,9 @@ export default function ProviderModelsSection({
               onTestModel={onTestModel}
               testStatus={modelTestStatus[model.id] || null}
               testingModel={testingModelId === model.id}
+              contextWindowOverride={contextOverrides[model.id] ?? null}
+              onSaveContextWindowOverride={saveContextWindowOverride}
+              savingContextOverride={savingContextModelId === model.id}
             />
           );
         })}

@@ -18,7 +18,7 @@
  * isolation intact: a different key → a different id → a miss; no key → undefined
  * → the anonymous (`__anon__`) bucket, which only matches unauthenticated stores.
  */
-import { getMcpHttpAuthHeadersForInternalFetch } from "./httpAuthContext.ts";
+import { getMcpHttpAuthHeadersForInternalFetch, hasMcpHttpAuthContext } from "./httpAuthContext.ts";
 
 type ApiKeyLookup = (rawKey: string) => Promise<{ id?: string | number | null } | null>;
 
@@ -75,7 +75,9 @@ export async function resolveMcpCallerApiKeyId(): Promise<string | undefined> {
   const fromHeaders = await resolvePrincipalFromHeaders(getMcpHttpAuthHeadersForInternalFetch());
   if (fromHeaders !== undefined) return fromHeaders;
 
-  // 2. Fallback: env var (stdio transport, no HTTP context)
+  // 2. Fallback: env var, for stdio only. An HTTP caller whose key is not in the
+  // forwarded headers (x-goog-api-key, for one) must not become the env-key principal.
+  if (hasMcpHttpAuthContext()) return undefined;
   return resolvePrincipalFromEnv();
 }
 
@@ -107,8 +109,9 @@ async function resolvePrincipalFromEnv(): Promise<string | undefined> {
  *
  * `extra.authInfo.clientId` is the key id the transport resolved with the same extractor the route
  * used to authenticate the request, so it covers every header form the route accepts. The
- * request-header lookup is kept as a second source, and the explicit argument is honoured only when
- * no caller can be resolved at all (a local process with no key, which is already trusted).
+ * request-header lookup is kept as a second source. The explicit argument is honoured only off the
+ * HTTP transports (stdio: a local process, already trusted). An HTTP request that resolves no caller
+ * gets `undefined`: nothing authenticates the id it names, so it must not choose the tenant.
  */
 export async function resolveMcpToolOwnerId(
   extra: { authInfo?: { clientId?: string } } | undefined,
@@ -119,6 +122,7 @@ export async function resolveMcpToolOwnerId(
   if (authenticated) return authenticated;
   const caller = await resolveMcpCallerApiKeyId().catch(() => undefined);
   if (caller) return caller;
+  if (hasMcpHttpAuthContext()) return undefined;
   const requested = typeof explicit === "string" ? explicit.trim() : "";
   return requested || undefined;
 }

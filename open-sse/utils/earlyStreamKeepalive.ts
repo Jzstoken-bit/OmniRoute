@@ -39,7 +39,7 @@ import {
   buildSyntheticResponsesFailureId,
 } from "./responsesSequence.ts";
 import { withUpstreamErrorDetail } from "./upstreamErrorDetail.ts";
-import { mergeAbortSignals } from "../executors/base/mergeAbortSignals.ts";
+import { mergeAbortSignalsUnpinned } from "../executors/base/mergeAbortSignals.ts";
 
 const ENCODER = new TextEncoder();
 const KEEPALIVE_FRAME = ENCODER.encode(": keepalive\n\n");
@@ -223,6 +223,50 @@ function buildResponsesErrorDataLine(
   });
 }
 
+/**
+ * Reshapes an already-sanitized Chat Completions error for the slow path.
+ *
+ * Once a keepalive byte commits HTTP 200, the original HTTP status and
+ * Retry-After header cannot reach the client. Keep the public string `code`
+ * intact (clients use it as a stable identifier) and add numeric `status`
+ * instead of changing that field's type.
+ */
+function buildChatErrorDataLine(
+  text: string,
+  meta: { status: number; retryAfterSeconds: number | null }
+): string {
+  const fallback = () =>
+    JSON.stringify({
+      error: {
+        message: "stream_error",
+        type: "stream_error",
+        status: meta.status,
+        ...(meta.retryAfterSeconds !== null ? { retry_after: meta.retryAfterSeconds } : {}),
+      },
+    });
+  const trimmed = text.trim();
+  if (!trimmed) return fallback();
+
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fallback();
+    const body = parsed as Record<string, unknown>;
+    const error = body.error;
+    if (!error || typeof error !== "object" || Array.isArray(error)) return fallback();
+
+    return JSON.stringify({
+      ...body,
+      error: {
+        ...(error as Record<string, unknown>),
+        status: meta.status,
+        ...(meta.retryAfterSeconds !== null ? { retry_after: meta.retryAfterSeconds } : {}),
+      },
+    });
+  } catch {
+    return fallback();
+  }
+}
+
 export type EarlyStreamKeepaliveOptions = {
   /** Wait this long for the handler before committing to a keepalive stream. */
   thresholdMs?: number;
@@ -282,6 +326,8 @@ export type EarlyStreamKeepaliveOptions = {
    * pass the one returned by the helper).
    */
   deadlineController?: AbortController | null;
+  /** Abort pending handler work when the consumer cancels a synthetic stream. */
+  abortOnCancel?: boolean;
   /**
    * Absolute last-resort bound for the slow path, in ms. Internal default
    * (SLOW_PATH_DEADLINE_MS); non-positive disables. Never an exposed setting.
@@ -297,8 +343,10 @@ export type EarlyStreamKeepaliveOptions = {
 /**
  * Last-resort slow-path deadline: 1 980 000 ms (33 min), derived from the
  * largest legitimate sequential waits inside the handler, plus margin:
- * rate-limit queue 300 s + park-and-resume 120 s + cooldown budgets 300 s +
- * first-byte readiness ceiling 600 s = 1 320 s, + 660 s margin (~50%).
+ * rate-limit queue 300 s + park-and-resume 120 s + cooldown budgets 600 s
+ * (Wait for Cooldown's ceiling, #23110) + first-byte readiness ceiling 600 s
+ * = 1 620 s, + 360 s margin (~22%). Raising a cooldown budget ceiling past
+ * this margin needs this deadline raised with it.
  * Anything pending past this point is a stuck handler, not legitimate work.
  * Internal constant, never an exposed setting — routes share this default.
  */
@@ -381,7 +429,7 @@ export function withDeadlineSignal(request: Request): {
 } {
   const deadlineController = new AbortController();
   const combined = request.signal
-    ? mergeAbortSignals(request.signal, deadlineController.signal)
+    ? mergeAbortSignalsUnpinned(request.signal, deadlineController.signal)
     : deadlineController.signal;
   const headers = new Headers(request.headers);
   // Internal routing token only (never logged, never forwarded upstream — the
@@ -698,24 +746,49 @@ export async function withEarlyStreamKeepalive(
             // Real SSE stream — forward it verbatim.
             upstreamReader = response.body.getReader();
             let bytesForwarded = 0;
+            // Last four forwarded bytes. A finished SSE event ends in \n\n (or \r\n\r\n).
+            const tail = [0, 0, 0, 0];
+            const noteTail = (value: Uint8Array) => {
+              for (let i = 0; i < value.byteLength; i++) {
+                tail.copyWithin(0, 1);
+                tail[3] = value[i];
+              }
+            };
+            const endedOnEventBoundary = () => {
+              if (bytesForwarded >= 2 && tail[2] === 0x0a && tail[3] === 0x0a) return true;
+              return (
+                bytesForwarded >= 4 &&
+                tail[0] === 0x0d &&
+                tail[1] === 0x0a &&
+                tail[2] === 0x0d &&
+                tail[3] === 0x0a
+              );
+            };
             try {
               while (true) {
                 const { done, value } = await upstreamReader.read();
                 if (done) break;
-                if (value) {
+                if (value && value.byteLength > 0) {
                   controller.enqueue(value);
                   bytesForwarded += value.byteLength;
+                  noteTail(value);
                 }
               }
             } catch {
               if (aborted) return;
-              if (bytesForwarded === 0) {
+              if (bytesForwarded === 0 || endedOnEventBoundary()) {
+                // Nothing forwarded yet, or the last forwarded bytes finished an
+                // SSE event: append one generic terminal error event and close
+                // cleanly. controller.error() here is what Claude Code reports as
+                // "The response stream was malformed" after it has already shown
+                // the text (#18773), and a quiet close would pass a failed turn
+                // off as complete.
                 controller.enqueue(errorFrame);
                 recordClientBytes(errorFrame);
               } else {
-                // The last forwarded bytes may end inside an SSE frame. Fail the
-                // transport instead of appending invalid SSE or reporting clean EOF.
-                // Never expose the upstream exception, its stack, or its cause.
+                // The client already holds a cut frame. Reject the transport so
+                // that half line is not a clean EOF, and do not append another
+                // frame or the upstream's own message.
                 streamErrored = true;
                 controller.error(new Error("Upstream stream failed before completion."));
               }
@@ -726,14 +799,22 @@ export async function withEarlyStreamKeepalive(
             // change. Frame the (already-sanitized) body as an in-band error event
             // instead of forwarding raw JSON, which would be malformed SSE.
             const text = response.body ? await response.text().catch(() => "") : "";
+            // Only a real error is reshaped and terminated here (#18557): a late
+            // non-SSE success keeps its body rather than turning into a stream_error.
+            const isLateChatError = errorFrameFormat === "chat" && response.status >= 400;
             const dataLine =
               errorFrameFormat === "responses"
                 ? buildResponsesErrorDataLine(text, {
                     status: response.status,
                     retryAfterSeconds: readRetryAfterSeconds(response.headers),
                   })
-                : text.trim() ||
-                  JSON.stringify({ error: { message: "stream_error", type: "stream_error" } });
+                : isLateChatError
+                  ? buildChatErrorDataLine(text, {
+                      status: response.status,
+                      retryAfterSeconds: readRetryAfterSeconds(response.headers),
+                    })
+                  : text.trim() ||
+                    JSON.stringify({ error: { message: "stream_error", type: "stream_error" } });
             const framed =
               errorFrameFormat === "anthropic"
                 ? `event: error\ndata: ${dataLine}\n\n`
@@ -741,6 +822,11 @@ export async function withEarlyStreamKeepalive(
             const framedBytes = ENCODER.encode(framed);
             controller.enqueue(framedBytes);
             recordClientBytes(framedBytes);
+            if (isLateChatError) {
+              const done = ENCODER.encode("data: [DONE]\n\n");
+              controller.enqueue(done);
+              recordClientBytes(done);
+            }
           }
         }
       } catch {
@@ -767,11 +853,12 @@ export async function withEarlyStreamKeepalive(
         }
       }
     },
-    cancel() {
+    cancel(reason) {
       // Consumer (Next.js → client) went away — stop keepalives and release the upstream.
       aborted = true;
       stopDeadline();
       stopKeepalive();
+      if (options.abortOnCancel) deadlineController?.abort(reason);
       upstreamReader?.cancel().catch(() => {});
     },
   });
